@@ -91,6 +91,28 @@ int main( int argc, char **args ){
 	PetscPrintf(PETSC_COMM_WORLD,"... matrix Loaded \n");	
 	PetscBarrier(NULL);
 
+//##### Symmetric diagonal (Jacobi) scaling of the whole outer matrix, before any block extraction.
+//      Replace A by S*A*S with S = diag(1/sqrt(|A_ii|)); rows with a zero diagonal are left unscaled.
+//      Done in place, so the extracted blocks, the RHS (built from the chosen exact solution)
+//      and the reported error all remain consistent with the scaled system (no unscaling needed).
+	Vec diagScale;
+	MatCreateVecs(A_input, &diagScale, NULL);
+	MatGetDiagonal(A_input, diagScale);
+	{
+		PetscInt     nScaleLoc;
+		PetscScalar *scaleArray;
+		VecGetLocalSize(diagScale, &nScaleLoc);
+		VecGetArray(diagScale, &scaleArray);
+		for (PetscInt i = 0; i < nScaleLoc; i++) {
+			PetscReal d = PetscAbsScalar(scaleArray[i]);
+			scaleArray[i] = d > 0.0 ? 1.0/PetscSqrtReal(d) : 1.0;
+		}
+		VecRestoreArray(diagScale, &scaleArray);
+	}
+	MatDiagonalScale(A_input, diagScale, diagScale);
+	VecDestroy(&diagScale);
+	PetscPrintf(PETSC_COMM_WORLD,"Applied symmetric diagonal scaling S*A*S to the outer matrix\n");
+
 //####	Decompose the matrix A_input into 4 blocks M, G, D, C
 	Mat M, G, D, C;
 	PetscInt nrows, ncolumns;//Total number of rows and columns of A_input
@@ -181,6 +203,7 @@ int main( int argc, char **args ){
 	KSPSetType(ksp,KSPFBCGS);//Or KSPFGMRES
 	PetscCall( KSPSetOperators(ksp,A_input,A_input) );
 	KSPSetTolerances(ksp,rtol,PETSC_DEFAULT,PETSC_DEFAULT, PETSC_DEFAULT);
+   KSPSetNormType(ksp,KSP_NORM_UNPRECONDITIONED);
 	KSPGetPC(ksp,&pc);
 
 	PetscPrintf(PETSC_COMM_WORLD,"Setting the preconditioner...\n");
@@ -196,9 +219,39 @@ int main( int argc, char **args ){
 	KSPGetPC(kspArray[0], &pc1);
 	KSPGetPC(kspArray[1], &pc2);
 
+   /*
+   RUN WITH:
+./compile_pflare_test.sh && ./tests/src/testSaddlePointLinearSolver_2x2_Schur_PFLARE     -f0 ./Matrix_CEA_2x2.petsc -nU 20344 -nP 9552 -on_error_abort -ksp_monitor -ksp_view -use_airg -fieldsplit_0_ksp_monitor -fieldsplit_0_pc_air_diag_scale_polys -fieldsplit_0_pc_air_coarsest_diag_scale_polys -fieldsplit_0_pc_air_cf_splitting_type diag_dom -fieldsplit_0_pc_air_a_lump -fieldsplit_0_pc_air_a_drop 1e-6 -fieldsplit_0_pc_air_r_drop 1e-4 -fieldsplit_0_pc_air_strong_threshold 0.2 -fieldsplit_0_pc_air_print_stats_timings -fieldsplit_1_ksp_monitor -fieldsplit_1_ksp_max_it 5 -fieldsplit_0_ksp_max_it 2   
+   
+   */
+
 	PetscBool useJacobiInv = PETSC_TRUE;
-    
-    if (useJacobiInv)//Extract the diagonal of M to build a diagonal approximate inverse used in the approximate Schur complement
+	PetscBool useAirgInexact = PETSC_FALSE;//-use_airg : solve the velocity block M inexactly with AIRG instead of an approximate-inverse apply
+	PetscReal airgInnerRtol   = 1.0e-2;    //-airg_inner_rtol   : relative tolerance (only binds if more than one V-cycle is allowed)
+	PetscInt  airgInnerMaxits = 1;         //-airg_inner_maxits : number of AIRG V-cycles (undamped Richardson iterations)
+	PetscOptionsGetBool(NULL, NULL, "-use_airg",         &useAirgInexact,  NULL);
+	PetscOptionsGetReal(NULL, NULL, "-airg_inner_rtol",  &airgInnerRtol,   NULL);
+	PetscOptionsGetInt (NULL, NULL, "-airg_inner_maxits",&airgInnerMaxits, NULL);
+
+    if (useAirgInexact)//Solve M inexactly with AIRG, and solve the FULL Schur complement matrix-free (see Schur setup below)
+    {
+        //No assembled M^-1 is needed here for the Schur OPERATOR : it is solved matrix-free further down,
+        //reusing this AIRG velocity solve for the M^-1 action (a cheap explicit Sp is built there, but only as a preconditioner).
+
+        //Velocity sub-solve : a single AIRG V-cycle applied as one undamped Richardson iteration
+        //(KSPRICHARDSON, scale 1.0, max its = airgInnerMaxits, default 1), rather than a GMRES solve to a tolerance.
+        //The outer solver is flexible (KSPFBCGS), so it tolerates this fixed inner preconditioner.
+        //These are only DEFAULTS : the sub-KSP carries the "fieldsplit_0_" prefix, so the KSPSetFromOptions
+        //call below lets any -fieldsplit_0_* command-line options (incl. PCAIR -fieldsplit_0_pc_air_*) override them.
+        KSPSetType( kspArray[0], KSPRICHARDSON);
+        KSPRichardsonSetScale( kspArray[0], 1.0);//undamped Richardson
+        KSPSetTolerances( kspArray[0], airgInnerRtol, PETSC_DEFAULT, PETSC_DEFAULT, airgInnerMaxits);
+        PCSetType( pc1, PCAIR);
+        KSPSetFromOptions( kspArray[0]);//apply -fieldsplit_0_* options (KSP + PCAIR) on top of the defaults above
+        PetscCall( PCSetUp( pc1) );
+        PetscPrintf(PETSC_COMM_WORLD,"Velocity block M solved by AIRG (PCAIR) via undamped Richardson; tune with -fieldsplit_0_* options.\n");
+    }
+    else if (useJacobiInv)//Extract the diagonal of M to build a diagonal approximate inverse used in the approximate Schur complement
     {
         PCSetType( pc1, PCJACOBI);
         Vec v;
@@ -221,20 +274,43 @@ int main( int argc, char **args ){
         PCPFLAREINVGetType(pc1,  &invType);
         PetscPrintf(PETSC_COMM_WORLD,"Built an approximate inverse using PCPFLAREINV type = %d, polynomial order = %d, sparsity order = %d\n", invType, pflarePolyOrder, pflareSparsityOrder);
         PetscPrintf(PETSC_COMM_WORLD,"  (for the record PFLAREINV_ARNOLDI = %d, PFLAREINV_NEUMANN = %d, PFLAREINV_JACOBI = %d, PFLAREINV_WJACOBI = %d)\n\n", PFLAREINV_ARNOLDI, PFLAREINV_NEUMANN, PFLAREINV_JACOBI, PFLAREINV_WJACOBI);
-        
-        KSPGetOperators( kspArray[1], &S  , &Sp);//Here we get the Schur preconditioning matrix Sp
-    
+
         //Extract approximate inverse from Pflare
         PCPFLAREINVGetInverseMat( pc1, &Ap);
     }
-    
-    //Build the approximate schur complement
-    getSchurComplement( Ap, G, D, C, &Sp );//Sparse Schur complement is built and stord in Sp
-    //Give approx schur complement to the schur system
-    KSPSetOperators( kspArray[1],   S,  Sp);  
 
-    //Call KSPSolve
-    PCSetType( pc2, PCLU);//try PCGAMG, PCHYPRE and PCAIR
+    //Get the implicit Schur complement operator S (the Amat of the Schur sub-KSP).
+    //Its M^-1 action is whatever the velocity sub-solve above provides (AIRG under -use_airg).
+    KSPGetOperators( kspArray[1], &S  , &Sp);
+
+    if (useAirgInexact)
+    {
+        //Matrix-free solve of the FULL Schur complement S = C - D M^-1 G, with M^-1 applied by the AIRG
+        //velocity sub-solve. Because that inner solve is a fixed (undamped Richardson) linear operator,
+        //S is a genuine linear operator, so a plain GMRES on the outside is well posed.
+        //Preconditioned by the cheap explicit approximate Schur Sp = C - D diag(M)^-1 G (sparse, LU-factored).
+        Vec v;
+        MatCreateVecs(M,NULL,&v);
+        MatGetDiagonal(M,v);
+        VecReciprocal(v);
+        MatCreateDiagonal( v, &Ap);
+        VecDestroy(&v);
+        getSchurComplement( Ap, G, D, C, &Sp );//explicit approx, used ONLY as the preconditioning matrix (Pmat)
+
+        KSPSetType( kspArray[1], KSPGMRES);
+        KSPSetOperators( kspArray[1], S, Sp);//operator = matrix-free full S ; Pmat = sparse approx Sp
+        PCSetType( pc2, PCLU);//factor the sparse approximate Schur complement as the preconditioner
+        KSPSetFromOptions( kspArray[1]);//allow -fieldsplit_1_* overrides (ksp type/tol, pc, monitors, ...)
+        PetscPrintf(PETSC_COMM_WORLD,"Schur complement solved MATRIX-FREE on full S = C - D M^-1 G (AIRG M^-1), GMRES + LU(C - D diag(M)^-1 G) preconditioner; tune with -fieldsplit_1_* options\n");
+    }
+    else
+    {
+        //Build the explicit approximate Schur complement Sp = C - D Ap G and solve it directly (LU).
+        getSchurComplement( Ap, G, D, C, &Sp );//Sparse Schur complement is built and stored in Sp
+        KSPSetOperators( kspArray[1],   S,  Sp);//operator S (implicit), preconditioning matrix Sp (explicit approx)
+        PCSetType( pc2, PCLU);//try PCGAMG, PCHYPRE and PCAIR
+    }
+
     PetscCall( PCSetUp( pc) );
 	KSPSetFromOptions(ksp);
 	KSPSetUp(ksp);
